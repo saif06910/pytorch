@@ -1882,6 +1882,64 @@ class TestDistributionsDevice(DistributionsTestCase):
             ).logpmf(sample.cpu().numpy())
             self.assertEqual(log_prob, expected, atol=1e-4, rtol=0)
 
+    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    def test_count_log_prob_large_counts(self):
+        # The terms of these log probabilities grow with the counts while their sum
+        # stays small, so adding them up directly rounds the answer away in float32.
+        value = torch.tensor([310.0, 5000.0, 20100.0, 10000.0, 5001000.0])
+        total_count = torch.tensor([1e4, 1e5, 1e6, 1e7, 1e7])
+        rate = torch.tensor([300.0, 5000.0, 2e4, 1e4, 5e6])
+        probs = rate / total_count
+        value_np, total_count_np, rate_np, probs_np = (
+            x.cpu().double().numpy() for x in (value, total_count, rate, probs)
+        )
+        odds_np = rate_np / total_count_np
+
+        for dist, expected in [
+            (Poisson(rate), scipy.stats.poisson(rate_np)),
+            (Binomial(total_count, probs), scipy.stats.binom(total_count_np, probs_np)),
+            (
+                NegativeBinomial(total_count, logits=probs.log()),
+                scipy.stats.nbinom(total_count_np, 1 / (1 + odds_np)),
+            ),
+        ]:
+            log_prob = dist.log_prob(value)
+            expected = torch.tensor(expected.logpmf(value_np), dtype=log_prob.dtype)
+            self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
+
+    def test_binomial_log_prob_sums_to_one(self):
+        # mean 20000, standard deviation 140
+        value = torch.arange(19000.0, 21000.0)
+        log_prob = Binomial(1000000, torch.tensor(0.02)).log_prob(value)
+        self.assertEqual(log_prob.exp().sum(), torch.tensor(1.0), atol=1e-3, rtol=0)
+
+    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    def test_negative_binomial_total_count_grad(self):
+        value = torch.tensor([0.0, 0.0, 7.0, 20.0, 20.0])
+        total_count = torch.tensor([0.5, 20.0, 5.0, 1e3, 1e5], requires_grad=True)
+        logits = torch.tensor([1.0, -1.0, 0.5, -4.5, -9.0])
+        log_prob = NegativeBinomial(total_count, logits=logits).log_prob(value)
+        actual = grad(log_prob.sum(), total_count)[0]
+        params = (value, total_count, logits)
+        k, r, l = (x.detach().cpu().double().numpy() for x in params)
+        expected = scipy.special.digamma(r + k) - scipy.special.digamma(r)
+        expected = torch.tensor(expected - np.log1p(np.exp(l)), dtype=actual.dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=1e-3)
+
+    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    def test_binomial_total_count_grad(self):
+        # all successes, no successes, no trials
+        value = torch.tensor([5.0, 100.0, 0.0, 0.0])
+        total_count = torch.tensor([5.0, 100.0, 5.0, 0.0], requires_grad=True)
+        logits = torch.tensor([2.0, 0.0, 0.5, 0.5])
+        log_prob = Binomial(total_count, logits=logits).log_prob(value)
+        actual = grad(log_prob.sum(), total_count)[0]
+        params = (value, total_count, logits)
+        k, n, l = (x.detach().cpu().double().numpy() for x in params)
+        expected = scipy.special.digamma(n + 1) - scipy.special.digamma(n - k + 1)
+        expected = torch.tensor(expected - np.log1p(np.exp(l)), dtype=actual.dtype)
+        self.assertEqual(actual, expected, atol=1e-4, rtol=0)
+
     def test_zero_excluded_binomial(self):
         vals = Binomial(
             total_count=torch.tensor(1.0),

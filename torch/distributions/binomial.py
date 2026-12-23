@@ -5,6 +5,7 @@ from torch import Tensor
 from torch.distributions import constraints
 from torch.distributions.distribution import Distribution
 from torch.distributions.utils import (
+    _binomial_log_prob,
     broadcast_all,
     lazy_property,
     logits_to_probs,
@@ -13,11 +14,6 @@ from torch.distributions.utils import (
 
 
 __all__ = ["Binomial"]
-
-
-def _clamp_by_zero(x):
-    # works like clamp(x, min=0) but has grad at 0 is 0.5
-    return (x.clamp(min=0) + x - x.clamp(max=0)) / 2
 
 
 class Binomial(Distribution):
@@ -140,21 +136,8 @@ class Binomial(Distribution):
     def log_prob(self, value):
         if self._validate_args:
             self._validate_sample(value)
-        log_factorial_n = torch.lgamma(self.total_count + 1)
-        log_factorial_k = torch.lgamma(value + 1)
-        log_factorial_nmk = torch.lgamma(self.total_count - value + 1)
-        # k * log(p) + (n - k) * log(1 - p) = k * (log(p) - log(1 - p)) + n * log(1 - p)
-        #     (case logit < 0)              = k * logit - n * log1p(e^logit)
-        #     (case logit > 0)              = k * logit - n * (log(p) - log(1 - p)) + n * log(p)
-        #                                   = k * logit - n * logit - n * log1p(e^-logit)
-        #     (merge two cases)             = k * logit - n * max(logit, 0) - n * log1p(e^-|logit|)
-        normalize_term = (
-            self.total_count * _clamp_by_zero(self.logits)
-            + self.total_count * torch.log1p(torch.exp(-torch.abs(self.logits)))
-            - log_factorial_n
-        )
-        return (
-            value * self.logits - log_factorial_k - log_factorial_nmk - normalize_term
+        return _binomial_log_prob(
+            value, self.total_count - value, self.total_count, self.logits
         )
 
     def entropy(self):

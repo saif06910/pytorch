@@ -1,12 +1,12 @@
 # mypy: allow-untyped-defs
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 from torch.distributions import constraints
 from torch.distributions.distribution import Distribution
 from torch.distributions.gamma import Gamma
 from torch.distributions.utils import (
+    _binomial_log_prob,
     broadcast_all,
     lazy_property,
     logits_to_probs,
@@ -131,20 +131,14 @@ class NegativeBinomial(Distribution):
         if self._validate_args:
             self._validate_sample(value)
 
-        log_unnormalized_prob = self.total_count * F.logsigmoid(
-            -self.logits
-        ) + value * F.logsigmoid(self.logits)
-
-        log_normalization = (
-            -torch.lgamma(self.total_count + value)
-            + torch.lgamma(1.0 + value)
-            + torch.lgamma(self.total_count)
+        # The count is a binomial over all trials, except that the last trial is always
+        # one of the `total_count` negative ones.
+        num_trials = self.total_count + value
+        log_binomial = _binomial_log_prob(
+            value, self.total_count, num_trials, self.logits
         )
+        log_last_negative = self.total_count.log() - num_trials.log()
         # The case self.total_count == 0 and value == 0 has probability 1 but
-        # lgamma(0) is infinite. Handle this case separately using a function
+        # log_last_negative is nan. Handle this case separately using a function
         # that does not modify tensors in place to allow Jit compilation.
-        log_normalization = log_normalization.masked_fill(
-            self.total_count + value == 0.0, 0.0
-        )
-
-        return log_unnormalized_prob - log_normalization
+        return log_binomial + log_last_negative.masked_fill(num_trials == 0.0, 0.0)

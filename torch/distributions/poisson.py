@@ -4,7 +4,7 @@ import torch
 from torch import Tensor
 from torch.distributions import constraints
 from torch.distributions.exp_family import ExponentialFamily
-from torch.distributions.utils import broadcast_all
+from torch.distributions.utils import _poisson_log_prob, broadcast_all
 from torch.types import _Number, Number
 
 
@@ -76,7 +76,7 @@ class Poisson(ExponentialFamily):
         if self._validate_args:
             self._validate_sample(value)
         rate, value = broadcast_all(self.rate, value)
-        return value.xlogy(rate) - rate - (value + 1).lgamma()
+        return _poisson_log_prob(value, rate, rate.log())
 
     @property
     def _natural_params(self) -> tuple[Tensor]:

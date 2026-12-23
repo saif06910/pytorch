@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable, Sequence
 from functools import update_wrapper
 from typing import Any, Final, Generic, overload, TypeVar
@@ -140,6 +141,59 @@ def probs_to_logits(probs: Tensor, is_binary: bool = False) -> Tensor:
 
 T = TypeVar("T", contravariant=True)
 R = TypeVar("R", covariant=True)
+
+
+def _poisson_log_prob(value: Tensor, rate: Tensor, log_rate: Tensor) -> Tensor:
+    """
+    Computes ``value * log_rate - rate - lgamma(value + 1)``.
+
+    For large counts these terms are much bigger than their sum, so adding them up
+    rounds the answer away. Past a threshold this uses the expansion around
+    ``value == rate`` from Loader (2000), "Fast and Accurate Computation of Binomial
+    Probabilities", whose terms are all about as small as the answer.
+    """
+    value = value.to(torch.promote_types(value.dtype, rate.dtype))
+    is_large = value > 32
+    # Placeholders keep the branch that torch.where discards finite, else its
+    # gradient is nan.
+    k = torch.where(is_large, value, 32.0)
+    excess = (rate - k) / k
+    log_ratio = torch.where(
+        excess > -0.5, torch.log1p(excess.clamp(min=-0.5)), log_rate - k.log()
+    )
+    # lgamma(k + 1) minus Stirling's approximation of it
+    stirling_error = (1 / 12 - (1 / 360 - 1 / 1260 / k / k) / k / k) / k
+    half_log_2pi_k = 0.5 * (math.log(2 * math.pi) + k.log())
+    large = k * (log_ratio - excess) - half_log_2pi_k - stirling_error
+    # 0 * log(0) is 0 here
+    is_zero = (value == 0) & torch.isneginf(log_rate)
+    small = torch.where(is_zero, 0.0, value * log_rate) - rate
+    return torch.where(is_large, large, small - torch.lgamma(value + 1))
+
+
+def _binomial_log_prob(
+    successes: Tensor, failures: Tensor, total_count: Tensor, logits: Tensor
+) -> Tensor:
+    """
+    Computes the log probability of ``successes`` out of ``total_count`` trials, as that
+    of two independent Poisson counts given their sum.
+    """
+    # total_count can be 0
+    tiny = torch.finfo(total_count.dtype).tiny
+    log_count = total_count.clamp(min=tiny).log()
+    return (
+        _poisson_log_prob(
+            successes,
+            total_count * torch.sigmoid(logits),
+            log_count + F.logsigmoid(logits),
+        )
+        + _poisson_log_prob(
+            failures,
+            total_count * torch.sigmoid(-logits),
+            log_count + F.logsigmoid(-logits),
+        )
+        - _poisson_log_prob(total_count, total_count, log_count)
+    )
 
 
 class lazy_property(Generic[T, R]):
